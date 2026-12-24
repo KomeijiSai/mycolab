@@ -125,7 +125,35 @@ def _load_client_config() -> dict:
     return json.loads(res.read_text(encoding="utf-8"))
 
 
+# 【调试】令牌备份：0.7.6+ 的终端 colab CLI 跑任何命令都会把 token.json 当"旧令牌"迁入 keyring 后删除，
+# 导致 App（0.7.5 文件版）莫名掉登录。登录成功时备份一份；token.json 缺失时自动恢复；真正退出登录时一并清除。
+TOKEN_BACKUP_PATH = TOKEN_CONFIG_PATH + ".custom-client.bak"
+
+
+def _backup_token_file():
+    try:
+        if os.path.exists(TOKEN_CONFIG_PATH):
+            shutil.copyfile(TOKEN_CONFIG_PATH, TOKEN_BACKUP_PATH)
+            os.chmod(TOKEN_BACKUP_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def _restore_token_from_backup_if_missing():
+    if os.path.exists(TOKEN_CONFIG_PATH) or not os.path.exists(TOKEN_BACKUP_PATH):
+        return
+    try:
+        with open(TOKEN_BACKUP_PATH, "r", encoding="utf-8") as f:
+            json.load(f)
+        shutil.copyfile(TOKEN_BACKUP_PATH, TOKEN_CONFIG_PATH)
+        os.chmod(TOKEN_CONFIG_PATH, 0o600)
+        sys.stderr.write("[调试] colab_bridge: token.json 缺失，已从自定义客户端备份恢复\n")
+    except Exception:
+        pass
+
+
 def _has_valid_token() -> bool:
+    _restore_token_from_backup_if_missing()
     if not os.path.exists(TOKEN_CONFIG_PATH):
         return False
     try:
@@ -196,16 +224,112 @@ def _get_account_email() -> str:
     return ""
 
 
+# ---- 自有 OAuth 客户端的 loopback 回调支持 ----
+# 公共 ADC 客户端可用 Google SDK 页面 (REMOTE_REDIRECT_URI) 接收授权码；自有桌面客户端会被 Google 以
+# redirect_uri_mismatch 拒绝，只能走 loopback redirect。为保持 App「粘贴授权码」流程不变，生成授权链接时
+# 顺手拉起一个独立的本地回调接收器：Google 跳回本地端口时，把授权码渲染成可一键复制的页面。
+OAUTH_LOOPBACK_PORT = 8765
+OAUTH_LOOPBACK_TIMEOUT_SEC = 600
+
+
+def _is_custom_oauth_client() -> bool:
+    try:
+        cid = str((_load_client_config().get("installed") or {}).get("client_id") or "")
+        return bool(cid) and not cid.startswith(ADC_PUBLIC_CLIENT_PREFIX)
+    except Exception:
+        return False
+
+
+def _oauth_redirect_uri() -> str:
+    return f"http://localhost:{OAUTH_LOOPBACK_PORT}" if _is_custom_oauth_client() else REMOTE_REDIRECT_URI
+
+
+def _start_loopback_callback_helper(state: str) -> None:
+    """自有客户端时启动独立回调接收子进程；stdio 全部断开，避免宿主等待子进程输出的管道 EOF"""
+    if not _is_custom_oauth_client():
+        return
+    try:
+        # 清掉上一轮可能残留的接收器（旧 state 不匹配会导致校验失败）
+        subprocess.run(["pkill", "-f", "auth_callback_server"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "auth_callback_server",
+             "--port", str(OAUTH_LOOPBACK_PORT), "--state", state],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        print(f"WAKE_LOG: 🔄 已启动本地 OAuth 回调接收器 http://localhost:{OAUTH_LOOPBACK_PORT}"
+              f"（{OAUTH_LOOPBACK_TIMEOUT_SEC // 60} 分钟内有效）", flush=True)
+    except Exception as e:
+        print(f"WAKE_LOG: ⚠️ 本地 OAuth 回调接收器启动失败: {e}", flush=True)
+
+
+def cmd_auth_callback_server(port: int, expected_state: str = ""):
+    """【调试】独立子进程：在 loopback 端口等待 Google 跳回，展示授权码后退出；超时自动退出"""
+    import http.server
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            code = (q.get("code") or [""])[0]
+            err = (q.get("error") or [""])[0]
+            state = (q.get("state") or [""])[0]
+            if expected_state and state != expected_state:
+                title, body_html, ok = "授权状态校验失败", "state 不匹配，请回到 EasyColab 重新点击登录。", False
+            elif err:
+                title, body_html, ok = "授权未完成", f"Google 返回：<code>{html.escape(err)}</code>。请回到 EasyColab 重新点击登录。", False
+            elif code:
+                title, body_html, ok = "授权成功 · 请复制授权码", (
+                    '<div class="code" id="code">' + html.escape(code) + '</div>'
+                    '<p>已自动尝试复制到剪贴板；若未成功，请手动选中上方授权码复制，回到 <b>EasyColab</b> 粘贴到「授权码」输入框并点「确认」。</p>'
+                    '<p class="hint">本页面可以关闭。</p>'), True
+            else:
+                title, body_html, ok = "未收到授权码", "请回到 EasyColab 重新点击登录。", False
+            page = (
+                "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>EasyColab · " + html.escape(title) + "</title>"
+                "<style>body{font-family:-apple-system,'PingFang SC',sans-serif;background:#F6EFE4;color:#2E2219;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}"
+                ".box{background:#FFFDF9;border:1px solid #E4D6C3;border-radius:14px;padding:32px 36px;max-width:560px;width:90%;box-shadow:0 8px 30px rgba(46,34,25,.08)}"
+                "h1{font-size:20px;margin:0 0 14px}.code{font-family:'SF Mono',Menlo,monospace;font-size:15px;background:#F3E9DA;border:1px solid #E4D6C3;border-radius:8px;padding:12px;word-break:break-all;user-select:all;margin:0 0 14px}"
+                "p{margin:0 0 8px;line-height:1.6}.hint{color:#7A6653;font-size:13px}code{background:#F3E9DA;padding:1px 6px;border-radius:4px}</style></head><body>"
+                "<div class='box'><h1>EasyColab · " + html.escape(title) + "</h1>" + body_html + "</div>"
+                + ("<script>navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('code').innerText).catch(function(){});</script>" if ok else "")
+                + "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+    try:
+        srv = http.server.HTTPServer(("127.0.0.1", port), _Handler)
+    except OSError as e:
+        print(f"[调试] auth_callback_server 端口 {port} 监听失败: {e}", file=sys.stderr, flush=True)
+        return
+    srv.timeout = OAUTH_LOOPBACK_TIMEOUT_SEC
+    try:
+        srv.handle_request()  # 阻塞直到一次回调或超时
+    finally:
+        srv.server_close()
+
+
 def cmd_auth_url():
     client_config = _load_client_config()
     flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
-    flow.redirect_uri = REMOTE_REDIRECT_URI
+    flow.redirect_uri = _oauth_redirect_uri()
     # 显式传入 select_account consent，强制弹出 Google 多账号选择器以支持自由切换账号
-    auth_url, _ = flow.authorization_url(prompt="select_account consent", token_usage="remote")
+    auth_url, state = flow.authorization_url(prompt="select_account consent", token_usage="remote")
     os.makedirs(os.path.dirname(PKCE_VERIFIER_PATH), exist_ok=True)
     if getattr(flow, "code_verifier", None):
         with open(PKCE_VERIFIER_PATH, "w", encoding="utf-8") as f:
             f.write(flow.code_verifier)
+    _start_loopback_callback_helper(state)
     print(json.dumps({"ok": True, "auth_url": auth_url}))
 
 
@@ -213,11 +337,12 @@ def cmd_auth_code(code: str):
     try:
         client_config = _load_client_config()
         flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
-        flow.redirect_uri = REMOTE_REDIRECT_URI
+        flow.redirect_uri = _oauth_redirect_uri()
         if os.path.exists(PKCE_VERIFIER_PATH):
             with open(PKCE_VERIFIER_PATH, "r", encoding="utf-8") as f:
                 flow.code_verifier = f.read().strip()
-        flow.fetch_token(code=code.strip())
+        # 用户可能从地址栏复制 URL 编码形态的授权码（如 %2F），统一解码
+        flow.fetch_token(code=urllib.parse.unquote(code.strip()))
         creds = flow.credentials
         _clear_local_session_store()
         for p in (ACCOUNT_PROFILE_CACHE_PATH, PKCE_VERIFIER_PATH):
@@ -229,6 +354,8 @@ def cmd_auth_code(code: str):
         os.makedirs(os.path.dirname(TOKEN_CONFIG_PATH), exist_ok=True)
         with open(TOKEN_CONFIG_PATH, "w", encoding="utf-8") as f:
             f.write(creds.to_json())
+        os.chmod(TOKEN_CONFIG_PATH, 0o600)
+        _backup_token_file()
         return cmd_auth_status()
     except Exception as e:
         print(json.dumps({"ok": False, "logged_in": False, "error": str(e)}))
@@ -236,7 +363,7 @@ def cmd_auth_code(code: str):
 
 def cmd_auth_logout():
     _clear_local_session_store()
-    for p in (TOKEN_CONFIG_PATH, PKCE_VERIFIER_PATH, ACCOUNT_PROFILE_CACHE_PATH):
+    for p in (TOKEN_CONFIG_PATH, TOKEN_BACKUP_PATH, PKCE_VERIFIER_PATH, ACCOUNT_PROFILE_CACHE_PATH):
         if os.path.exists(p):
             try:
                 os.remove(p)
@@ -1517,6 +1644,10 @@ def main(argv=None):
     p_code = sub.add_parser("auth_code")
     p_code.add_argument("code", type=str)
 
+    p_cb = sub.add_parser("auth_callback_server")
+    p_cb.add_argument("--port", type=int, default=OAUTH_LOOPBACK_PORT)
+    p_cb.add_argument("--state", type=str, default="")
+
     p_wake = sub.add_parser("wake")
     p_wake.add_argument("--gpu", type=str, default="G4")
     p_wake.add_argument(
@@ -1538,6 +1669,8 @@ def main(argv=None):
         cmd_auth_logout()
     elif args.cmd == "auth_code":
         cmd_auth_code(args.code)
+    elif args.cmd == "auth_callback_server":
+        cmd_auth_callback_server(args.port, args.state)
     elif args.cmd == "wake":
         cmd_wake(args.gpu, args.app_py)
     elif args.cmd == "keepalive":

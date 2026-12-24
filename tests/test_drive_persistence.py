@@ -8,6 +8,7 @@ import tempfile
 import time
 import types
 import unittest
+import urllib.parse
 from contextlib import redirect_stdout
 from typing import Any, Dict
 from unittest import mock
@@ -187,3 +188,90 @@ class AppDrivePersistenceHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ColabBridgeOAuthRedirectTest(unittest.TestCase):
+    """自有 OAuth 客户端必须走 loopback redirect：Google SDK 页面对自有客户端返回 redirect_uri_mismatch"""
+
+    PUBLIC_CFG = {"installed": {"client_id": "764086051850-public.apps.googleusercontent.com",
+                                "client_secret": "pub", "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                                "token_uri": "https://oauth2.googleapis.com/token"}}
+    CUSTOM_CFG = {"installed": {"client_id": "12345678901-custom.apps.googleusercontent.com",
+                                "client_secret": "cust", "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                                "token_uri": "https://oauth2.googleapis.com/token"}}
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp()
+
+    def _auth_url_with(self, cfg):
+        buf = io.StringIO()
+        with mock.patch.object(colab_bridge, "_load_client_config", return_value=cfg), \
+             mock.patch.object(colab_bridge.subprocess, "Popen") as m_popen, \
+             mock.patch.object(colab_bridge.subprocess, "run") as m_run, \
+             mock.patch.object(colab_bridge, "PKCE_VERIFIER_PATH", os.path.join(self._tmp, "pkce.txt")), \
+             redirect_stdout(buf):
+            colab_bridge.cmd_auth_url()
+        return json.loads(buf.getvalue().strip().splitlines()[-1]), m_popen, m_run
+
+    def test_public_client_keeps_sdk_redirect_and_starts_no_helper(self):
+        out, m_popen, _ = self._auth_url_with(self.PUBLIC_CFG)
+        self.assertTrue(out["ok"])
+        self.assertIn("redirect_uri=https%3A%2F%2Fsdk.cloud.google.com", out["auth_url"])
+        m_popen.assert_not_called()
+
+    def test_custom_client_uses_loopback_and_starts_helper_with_state(self):
+        out, m_popen, m_run = self._auth_url_with(self.CUSTOM_CFG)
+        self.assertTrue(out["ok"])
+        self.assertIn(f"redirect_uri=http%3A%2F%2Flocalhost%3A{colab_bridge.OAUTH_LOOPBACK_PORT}", out["auth_url"])
+        m_popen.assert_called_once()
+        argv = m_popen.call_args.args[0]
+        self.assertIn("auth_callback_server", argv)
+        self.assertTrue(m_popen.call_args.kwargs.get("start_new_session"))
+        # 接收器必须拿到 state 用于校验，且启动前清理残留的旧接收器
+        state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(out["auth_url"]).query)).get("state", "")
+        self.assertIn(state, argv)
+        self.assertTrue(any("pkill" in str(c) for c in m_run.call_args_list))
+
+
+class ColabBridgeTokenBackupTest(unittest.TestCase):
+    """token.json 被 0.7.6+ 终端 CLI 删除时应从自定义客户端备份自愈；真正退出时备份一并清除"""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp()
+        self.tok = os.path.join(self._tmp, "token.json")
+        self.bak = self.tok + ".custom-client.bak"
+        self._patchers = [
+            mock.patch.object(colab_bridge, "TOKEN_CONFIG_PATH", self.tok),
+            mock.patch.object(colab_bridge, "TOKEN_BACKUP_PATH", self.bak),
+            mock.patch.object(colab_bridge, "PKCE_VERIFIER_PATH", os.path.join(self._tmp, "pkce")),
+            mock.patch.object(colab_bridge, "ACCOUNT_PROFILE_CACHE_PATH", os.path.join(self._tmp, "acct")),
+            mock.patch.object(colab_bridge, "_clear_local_session_store"),
+        ]
+        for p in self._patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_missing_token_is_restored_from_valid_backup(self):
+        with open(self.bak, "w", encoding="utf-8") as f:
+            json.dump({"client_id": "123-custom.apps.googleusercontent.com", "refresh_token": "r", "token": "t"}, f)
+        with redirect_stdout(io.StringIO()):
+            colab_bridge._has_valid_token()
+        self.assertTrue(os.path.exists(self.tok), "token.json 应从备份恢复")
+
+    def test_invalid_backup_is_not_restored(self):
+        with open(self.bak, "w", encoding="utf-8") as f:
+            f.write("not json")
+        with redirect_stdout(io.StringIO()):
+            colab_bridge._has_valid_token()
+        self.assertFalse(os.path.exists(self.tok), "坏备份不应被恢复")
+
+    def test_logout_removes_backup_too(self):
+        with open(self.bak, "w", encoding="utf-8") as f:
+            json.dump({"client_id": "x"}, f)
+        with redirect_stdout(io.StringIO()):
+            colab_bridge.cmd_auth_logout()
+        self.assertFalse(os.path.exists(self.bak), "退出登录应同时清除备份")
