@@ -22,7 +22,11 @@ import signal
 import argparse
 import tempfile
 import threading
+import traceback
 import contextlib
+import html
+import shutil
+import subprocess
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -90,7 +94,12 @@ def _sync_macos_system_proxies_to_env():
 _sync_macos_system_proxies_to_env()
 os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "75")
 
-from colab_cli.auth import PUBLIC_SCOPES, TOKEN_CONFIG_PATH, REMOTE_REDIRECT_URI
+try:
+    from colab_cli.auth import PUBLIC_SCOPES, TOKEN_CONFIG_PATH, REMOTE_REDIRECT_URI
+except ImportError:
+    # google-colab-cli >= 0.7.6 将 TOKEN_CONFIG_PATH 改名为 LEGACY_TOKEN_PATH，且令牌改存 keyring（见下方警告）；此回退仅避免导入崩溃，不代表完整兼容
+    from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI, LEGACY_TOKEN_PATH as TOKEN_CONFIG_PATH
+    sys.stderr.write("[调试] colab_bridge: 警告 google-colab-cli >= 0.7.6 已改用系统 keyring 存储 OAuth 令牌并在迁移后删除 token.json，而本 bridge 仍直接读写 token.json，登录状态将无法持久化；请将 venv 内 google-colab-cli 固定为 <0.7.6\n")
 from colab_cli.common import state
 from colab_cli.client import (
     Accelerator,
@@ -116,7 +125,35 @@ def _load_client_config() -> dict:
     return json.loads(res.read_text(encoding="utf-8"))
 
 
+# 【调试】令牌备份：0.7.6+ 的终端 colab CLI 跑任何命令都会把 token.json 当"旧令牌"迁入 keyring 后删除，
+# 导致 App（0.7.5 文件版）莫名掉登录。登录成功时备份一份；token.json 缺失时自动恢复；真正退出登录时一并清除。
+TOKEN_BACKUP_PATH = TOKEN_CONFIG_PATH + ".custom-client.bak"
+
+
+def _backup_token_file():
+    try:
+        if os.path.exists(TOKEN_CONFIG_PATH):
+            shutil.copyfile(TOKEN_CONFIG_PATH, TOKEN_BACKUP_PATH)
+            os.chmod(TOKEN_BACKUP_PATH, 0o600)
+    except Exception:
+        pass
+
+
+def _restore_token_from_backup_if_missing():
+    if os.path.exists(TOKEN_CONFIG_PATH) or not os.path.exists(TOKEN_BACKUP_PATH):
+        return
+    try:
+        with open(TOKEN_BACKUP_PATH, "r", encoding="utf-8") as f:
+            json.load(f)
+        shutil.copyfile(TOKEN_BACKUP_PATH, TOKEN_CONFIG_PATH)
+        os.chmod(TOKEN_CONFIG_PATH, 0o600)
+        sys.stderr.write("[调试] colab_bridge: token.json 缺失，已从自定义客户端备份恢复\n")
+    except Exception:
+        pass
+
+
 def _has_valid_token() -> bool:
+    _restore_token_from_backup_if_missing()
     if not os.path.exists(TOKEN_CONFIG_PATH):
         return False
     try:
@@ -187,16 +224,112 @@ def _get_account_email() -> str:
     return ""
 
 
+# ---- 自有 OAuth 客户端的 loopback 回调支持 ----
+# 公共 ADC 客户端可用 Google SDK 页面 (REMOTE_REDIRECT_URI) 接收授权码；自有桌面客户端会被 Google 以
+# redirect_uri_mismatch 拒绝，只能走 loopback redirect。为保持 App「粘贴授权码」流程不变，生成授权链接时
+# 顺手拉起一个独立的本地回调接收器：Google 跳回本地端口时，把授权码渲染成可一键复制的页面。
+OAUTH_LOOPBACK_PORT = 8765
+OAUTH_LOOPBACK_TIMEOUT_SEC = 600
+
+
+def _is_custom_oauth_client() -> bool:
+    try:
+        cid = str((_load_client_config().get("installed") or {}).get("client_id") or "")
+        return bool(cid) and not cid.startswith(ADC_PUBLIC_CLIENT_PREFIX)
+    except Exception:
+        return False
+
+
+def _oauth_redirect_uri() -> str:
+    return f"http://localhost:{OAUTH_LOOPBACK_PORT}" if _is_custom_oauth_client() else REMOTE_REDIRECT_URI
+
+
+def _start_loopback_callback_helper(state: str) -> None:
+    """自有客户端时启动独立回调接收子进程；stdio 全部断开，避免宿主等待子进程输出的管道 EOF"""
+    if not _is_custom_oauth_client():
+        return
+    try:
+        # 清掉上一轮可能残留的接收器（旧 state 不匹配会导致校验失败）
+        subprocess.run(["pkill", "-f", "auth_callback_server"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "auth_callback_server",
+             "--port", str(OAUTH_LOOPBACK_PORT), "--state", state],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        print(f"WAKE_LOG: 🔄 已启动本地 OAuth 回调接收器 http://localhost:{OAUTH_LOOPBACK_PORT}"
+              f"（{OAUTH_LOOPBACK_TIMEOUT_SEC // 60} 分钟内有效）", flush=True)
+    except Exception as e:
+        print(f"WAKE_LOG: ⚠️ 本地 OAuth 回调接收器启动失败: {e}", flush=True)
+
+
+def cmd_auth_callback_server(port: int, expected_state: str = ""):
+    """【调试】独立子进程：在 loopback 端口等待 Google 跳回，展示授权码后退出；超时自动退出"""
+    import http.server
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            code = (q.get("code") or [""])[0]
+            err = (q.get("error") or [""])[0]
+            state = (q.get("state") or [""])[0]
+            if expected_state and state != expected_state:
+                title, body_html, ok = "授权状态校验失败", "state 不匹配，请回到 EasyColab 重新点击登录。", False
+            elif err:
+                title, body_html, ok = "授权未完成", f"Google 返回：<code>{html.escape(err)}</code>。请回到 EasyColab 重新点击登录。", False
+            elif code:
+                title, body_html, ok = "授权成功 · 请复制授权码", (
+                    '<div class="code" id="code">' + html.escape(code) + '</div>'
+                    '<p>已自动尝试复制到剪贴板；若未成功，请手动选中上方授权码复制，回到 <b>EasyColab</b> 粘贴到「授权码」输入框并点「确认」。</p>'
+                    '<p class="hint">本页面可以关闭。</p>'), True
+            else:
+                title, body_html, ok = "未收到授权码", "请回到 EasyColab 重新点击登录。", False
+            page = (
+                "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>EasyColab · " + html.escape(title) + "</title>"
+                "<style>body{font-family:-apple-system,'PingFang SC',sans-serif;background:#F6EFE4;color:#2E2219;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}"
+                ".box{background:#FFFDF9;border:1px solid #E4D6C3;border-radius:14px;padding:32px 36px;max-width:560px;width:90%;box-shadow:0 8px 30px rgba(46,34,25,.08)}"
+                "h1{font-size:20px;margin:0 0 14px}.code{font-family:'SF Mono',Menlo,monospace;font-size:15px;background:#F3E9DA;border:1px solid #E4D6C3;border-radius:8px;padding:12px;word-break:break-all;user-select:all;margin:0 0 14px}"
+                "p{margin:0 0 8px;line-height:1.6}.hint{color:#7A6653;font-size:13px}code{background:#F3E9DA;padding:1px 6px;border-radius:4px}</style></head><body>"
+                "<div class='box'><h1>EasyColab · " + html.escape(title) + "</h1>" + body_html + "</div>"
+                + ("<script>navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('code').innerText).catch(function(){});</script>" if ok else "")
+                + "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+    try:
+        srv = http.server.HTTPServer(("127.0.0.1", port), _Handler)
+    except OSError as e:
+        print(f"[调试] auth_callback_server 端口 {port} 监听失败: {e}", file=sys.stderr, flush=True)
+        return
+    srv.timeout = OAUTH_LOOPBACK_TIMEOUT_SEC
+    try:
+        srv.handle_request()  # 阻塞直到一次回调或超时
+    finally:
+        srv.server_close()
+
+
 def cmd_auth_url():
     client_config = _load_client_config()
     flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
-    flow.redirect_uri = REMOTE_REDIRECT_URI
+    flow.redirect_uri = _oauth_redirect_uri()
     # 显式传入 select_account consent，强制弹出 Google 多账号选择器以支持自由切换账号
-    auth_url, _ = flow.authorization_url(prompt="select_account consent", token_usage="remote")
+    auth_url, state = flow.authorization_url(prompt="select_account consent", token_usage="remote")
     os.makedirs(os.path.dirname(PKCE_VERIFIER_PATH), exist_ok=True)
     if getattr(flow, "code_verifier", None):
         with open(PKCE_VERIFIER_PATH, "w", encoding="utf-8") as f:
             f.write(flow.code_verifier)
+    _start_loopback_callback_helper(state)
     print(json.dumps({"ok": True, "auth_url": auth_url}))
 
 
@@ -204,11 +337,12 @@ def cmd_auth_code(code: str):
     try:
         client_config = _load_client_config()
         flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
-        flow.redirect_uri = REMOTE_REDIRECT_URI
+        flow.redirect_uri = _oauth_redirect_uri()
         if os.path.exists(PKCE_VERIFIER_PATH):
             with open(PKCE_VERIFIER_PATH, "r", encoding="utf-8") as f:
                 flow.code_verifier = f.read().strip()
-        flow.fetch_token(code=code.strip())
+        # 用户可能从地址栏复制 URL 编码形态的授权码（如 %2F），统一解码
+        flow.fetch_token(code=urllib.parse.unquote(code.strip()))
         creds = flow.credentials
         _clear_local_session_store()
         for p in (ACCOUNT_PROFILE_CACHE_PATH, PKCE_VERIFIER_PATH):
@@ -220,6 +354,8 @@ def cmd_auth_code(code: str):
         os.makedirs(os.path.dirname(TOKEN_CONFIG_PATH), exist_ok=True)
         with open(TOKEN_CONFIG_PATH, "w", encoding="utf-8") as f:
             f.write(creds.to_json())
+        os.chmod(TOKEN_CONFIG_PATH, 0o600)
+        _backup_token_file()
         return cmd_auth_status()
     except Exception as e:
         print(json.dumps({"ok": False, "logged_in": False, "error": str(e)}))
@@ -227,7 +363,7 @@ def cmd_auth_code(code: str):
 
 def cmd_auth_logout():
     _clear_local_session_store()
-    for p in (TOKEN_CONFIG_PATH, PKCE_VERIFIER_PATH, ACCOUNT_PROFILE_CACHE_PATH):
+    for p in (TOKEN_CONFIG_PATH, TOKEN_BACKUP_PATH, PKCE_VERIFIER_PATH, ACCOUNT_PROFILE_CACHE_PATH):
         if os.path.exists(p):
             try:
                 os.remove(p)
@@ -579,6 +715,13 @@ def _single_shot_colab_assign():
             os.environ["COLAB_CLI_ASSIGN_RETRIES"] = prev_retries
 
 
+# 【调试】高配机型抢卡重试策略（模块级常量，便于测试引用与后续调整）：
+# 30 次，6s → 10s → 之后固定 20s（最后一个值复用），总计约 10 分钟；间隔别再压短，避免触发 Colab 429 限流。
+# 原值 3 次 / [6, 10] 对 G4 时段性缺货基本等于放弃。
+WAKE_ASSIGN_MAX_ATTEMPTS = 30
+WAKE_ASSIGN_RETRY_DELAYS = (6.0, 10.0, 20.0)
+
+
 def _allocate_fresh_session(session_name: str, gpu_type: str) -> SessionState:
     accel = _resolve_gpu_accel(gpu_type)
     gpu_desc = _gpu_display_label(accel)
@@ -588,8 +731,8 @@ def _allocate_fresh_session(session_name: str, gpu_type: str) -> SessionState:
 
     print(f"WAKE_LOG: 🚀 正在向 Google Colab 申请分配 {gpu_desc} 实例...", flush=True)
 
-    max_attempts = 3
-    retry_delays = [6.0, 10.0]
+    max_attempts = WAKE_ASSIGN_MAX_ATTEMPTS
+    retry_delays = list(WAKE_ASSIGN_RETRY_DELAYS)
     attempt = 0
     shape_idx = 0
     cleaned_412_orphans = False
@@ -836,7 +979,7 @@ def cmd_wake(gpu_type: str, app_py_path: str):
 
         print("WAKE_LOG: 正在云端配置 Google Drive 持久化、多模型引擎并启动隧道 (约需 40~90 秒)...", flush=True)
         boot_code = r"""
-import os, sys, time, re, shutil, subprocess
+import os, sys, time, re, shutil, subprocess, threading
 
 with open(ADMIN_STAGE, encoding="ascii") as stream:
     admin_password = stream.read()
@@ -869,40 +1012,73 @@ _native_drive_ok = (
     and os.path.exists("/content")
     and os.stat("/content/drive/MyDrive").st_dev != os.stat("/content").st_dev
 )
-if not _native_drive_ok and os.path.exists(rc_existing):
-    if not shutil.which("rclone"):
-        subprocess.run(
-            ["bash", "-lc", "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
-            check=False,
-        )
-    if shutil.which("rclone") and not os.path.ismount("/content/drive/MyDrive"):
-        mk_res = subprocess.run(["rclone", "mkdir", "easycolab_gdrive:EasyColab_Drive"], check=False)
-        if mk_res.returncode == 0 and os.path.exists("/dev/fuse") and (shutil.which("fusermount3") or shutil.which("fusermount")):
-            os.makedirs("/content/drive/MyDrive", exist_ok=True)
-            subprocess.Popen(
-                [
-                    "rclone", "mount", "easycolab_gdrive:EasyColab_Drive", "/content/drive/MyDrive",
-                    "--vfs-cache-mode", "writes",
-                    "--vfs-write-back", "3s",
-                    "--dir-cache-time", "15s",
-                    "--drive-chunk-size", "64M",
-                    "--buffer-size", "32M",
-                    "--allow-non-empty",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for _ in range(10):
-                if os.path.ismount("/content/drive/MyDrive"):
-                    print("✅ 已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！", flush=True)
+def _mount_gdrive():
+    # 【调试】后台安装 fuse3 + rclone 并挂载自有 OAuth 云盘。放线程里跑：rclone 下载偶尔极慢（实测 5 分钟），
+    # 以前同步执行会撞上启动单元 300 秒超时，内核被掐断后挂载步骤永远跑不到。报错全部落日志，不再吞掉。
+    _drv_log = open("/content/.easycolab_drive_mount.log", "a", buffering=1)
+    def _dlog(msg):
+        _drv_log.write(time.strftime("[%H:%M:%S] ") + str(msg) + "\n")
+    try:
+        if _native_drive_ok or os.path.ismount("/content/drive/MyDrive"):
+            _dlog("云盘已挂载，跳过")
+            return
+        # 新版 rclone 硬性依赖 fuse3 的 fusermount3；Colab 镜像只有 fuse2，不装必失败
+        # （报错形如 fusermount: exec: "fusermount3": executable file not found in $PATH）
+        if not shutil.which("fusermount3"):
+            _dlog("安装 fuse3 ...")
+            subprocess.run(["apt-get", "update", "-qq"], check=False, stdout=_drv_log, stderr=_drv_log)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "fuse3"], check=False, stdout=_drv_log, stderr=_drv_log)
+            _dlog("fusermount3: " + str(shutil.which("fusermount3")))
+        if not shutil.which("rclone"):
+            for _attempt in range(2):
+                _dlog("安装 rclone（第 %d 次）..." % (_attempt + 1))
+                subprocess.run(
+                    ["bash", "-lc", "curl -fL --connect-timeout 20 --max-time 240 https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
+                    check=False, stdout=_drv_log, stderr=_drv_log,
+                )
+                if shutil.which("rclone"):
                     break
-                time.sleep(0.5)
-            else:
-                try:
-                    if not os.listdir("/content/drive/MyDrive"):
-                        os.rmdir("/content/drive/MyDrive")
-                except Exception:
-                    pass
+            _dlog("rclone: " + str(shutil.which("rclone")))
+        if not shutil.which("rclone"):
+            _dlog("rclone 安装失败，放弃挂载")
+            return
+        mk_res = subprocess.run(["rclone", "mkdir", "easycolab_gdrive:EasyColab_Drive"], check=False, stdout=_drv_log, stderr=_drv_log)
+        if mk_res.returncode != 0:
+            _dlog("rclone mkdir 失败 rc=%s，放弃挂载" % mk_res.returncode)
+            return
+        if not os.path.exists("/dev/fuse") or not (shutil.which("fusermount3") or shutil.which("fusermount")):
+            _dlog("缺少 /dev/fuse 或 fusermount3，放弃挂载")
+            return
+        os.makedirs("/content/drive/MyDrive", exist_ok=True)
+        subprocess.Popen(
+            [
+                "rclone", "mount", "easycolab_gdrive:EasyColab_Drive", "/content/drive/MyDrive",
+                "--vfs-cache-mode", "writes",
+                "--vfs-write-back", "3s",
+                "--dir-cache-time", "15s",
+                "--drive-chunk-size", "64M",
+                "--buffer-size", "32M",
+                "--allow-non-empty",
+            ],
+            stdout=_drv_log, stderr=_drv_log,
+        )
+        for _ in range(60):
+            if os.path.ismount("/content/drive/MyDrive"):
+                print("✅ 已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！", flush=True)
+                _dlog("挂载成功")
+                return
+            time.sleep(0.5)
+        _dlog("挂载超时（30s），rclone 输出见上方日志")
+        try:
+            if not os.listdir("/content/drive/MyDrive"):
+                os.rmdir("/content/drive/MyDrive")
+        except Exception:
+            pass
+    except Exception as _e:
+        _dlog("挂载流程异常: %r" % (_e,))
+
+if not _native_drive_ok and os.path.exists(rc_existing):
+    threading.Thread(target=_mount_gdrive, daemon=True).start()
 
 # 1. 如果尚未安装 DiffSynth-Studio，自动快速安装 (含最新 transformers 以支持 Qwen3.8-27B)
 if not os.path.exists("/content/DiffSynth-Studio"):
@@ -994,12 +1170,30 @@ else:
                 except Exception:
                     pass
 
-        try:
-            outputs = _run_boot_on_runtime(use_saved_kernel=True)
-        except Exception:
-            target_session.kernel_id = None
-            target_session.session_id = None
-            outputs = _run_boot_on_runtime(use_saved_kernel=False)
+        # 【调试】启动单元执行加入重试退避：内核代理链路 (*.prod.r.colab.dev) 经代理节点时偶发
+        # SSL EOF / 连接被掐；原来只连试两次（旧内核→新内核）且无间隔，抖动一下就整体失败、实例白开。
+        # 现在首次失败后切新内核，之后仅对连接类错误重试，最多 6 次，退避 8/16/24/32 秒。
+        outputs = None
+        for boot_attempt in range(6):
+            try:
+                outputs = _run_boot_on_runtime(use_saved_kernel=(boot_attempt == 0))
+                break
+            except Exception as boot_err:
+                target_session.kernel_id = None
+                target_session.session_id = None
+                err_name = type(boot_err).__name__
+                retryable = (
+                    isinstance(boot_err, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+                    or "SSL" in err_name or "WebSocket" in err_name or "Timeout" in err_name or "Closed" in err_name
+                )
+                if boot_attempt == 0:
+                    print(f"WAKE_LOG: ℹ️ 旧内核连接失败（{err_name}），改用新内核重试...", flush=True)
+                    continue
+                if not retryable or boot_attempt == 5:
+                    raise
+                wait_s = 8 * boot_attempt
+                print(f"WAKE_LOG: ⚠️ 启动单元连接内核失败（{err_name}），{wait_s} 秒后第 {boot_attempt + 1} 次重试...", flush=True)
+                time.sleep(wait_s)
 
         for out in outputs:
             if "text" in out:
@@ -1501,6 +1695,10 @@ def main(argv=None):
     p_code = sub.add_parser("auth_code")
     p_code.add_argument("code", type=str)
 
+    p_cb = sub.add_parser("auth_callback_server")
+    p_cb.add_argument("--port", type=int, default=OAUTH_LOOPBACK_PORT)
+    p_cb.add_argument("--state", type=str, default="")
+
     p_wake = sub.add_parser("wake")
     p_wake.add_argument("--gpu", type=str, default="G4")
     p_wake.add_argument(
@@ -1522,6 +1720,8 @@ def main(argv=None):
         cmd_auth_logout()
     elif args.cmd == "auth_code":
         cmd_auth_code(args.code)
+    elif args.cmd == "auth_callback_server":
+        cmd_auth_callback_server(args.port, args.state)
     elif args.cmd == "wake":
         cmd_wake(args.gpu, args.app_py)
     elif args.cmd == "keepalive":
@@ -1536,6 +1736,9 @@ def run_cli(argv=None):
     """供独立 CLI 或打包后的 Windows exe (--bridge-cli) 子进程模式统一调用"""
     try:
         main(argv)
+    except Exception:
+        # 【调试】main() 内部异常必须打到 stderr（下方 os._exit 会跳过默认的 traceback 打印），否则宿主只能看到 "exit 0" 与空输出
+        traceback.print_exc()
     finally:
         sys.stdout.flush()
         sys.stderr.flush()

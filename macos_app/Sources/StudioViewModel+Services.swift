@@ -107,7 +107,7 @@ extension StudioViewModel {
             } else {
                 pipProc.arguments = [
                     "-m", "pip", "install", "-q", "--upgrade", "pip",
-                    "google-colab-cli>=0.7.5",
+                    "google-colab-cli>=0.7.5,<0.7.6",
                     "google-auth>=2.28.0",
                     "google-auth-oauthlib>=1.2.0",
                     "requests>=2.31.0",
@@ -160,21 +160,56 @@ extension StudioViewModel {
         }
         let script = self.bridgeScript
         return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: pyBin)
                 proc.arguments = [script] + args
                 let outPipe = Pipe()
+                let errPipe = Pipe()
                 proc.standardOutput = outPipe
-                proc.standardError = FileHandle.nullDevice
+                proc.standardError = errPipe
                 do {
                     try proc.run()
+                    // stderr 单独开并发读取，并在进程退出后用 DispatchGroup 汇合再取结果：避免子进程写满 64KB stderr 管道缓冲区、而当前线程仍在等 stdout EOF 导致双向死锁
+                    let errGroup = DispatchGroup()
+                    var errData = Data()
+                    errGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        errGroup.leave()
+                    }
                     let data = outPipe.fileHandleForReading.readDataToEndOfFile()
                     proc.waitUntilExit()
-                    let out = String(data: data, encoding: .utf8) ?? ""
-                    continuation.resume(returning: Self.extractJSONPayload(from: out))
+                    errGroup.wait()
+                    let payload = Self.extractJSONPayload(from: String(data: data, encoding: .utf8) ?? "")
+                    let status = proc.terminationStatus
+                    // 取 stderr 末尾最多 5 行非空内容拼成一行，截断到 ~600 字符，便于定位 colab_bridge.py 的 ImportError 等真实报错
+                    let tail = String((String(data: errData, encoding: .utf8) ?? "")
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .suffix(5)
+                        .joined(separator: " | ")
+                        .prefix(600))
+                    Task { @MainActor [weak self] in
+                        if let self, payload.isEmpty || status != 0 {
+                            // 只记录子命令名，避免把 auth_code 的授权码等敏感参数写入控制台日志
+                            self.liveConsoleLines.append(L(
+                                "【调试】bridge \(args.first ?? "") 执行失败 (exit \(status)): \(tail)",
+                                "[Debug] bridge \(args.first ?? "") failed (exit \(status)): \(tail)"
+                            ))
+                        }
+                        continuation.resume(returning: payload)
+                    }
                 } catch {
-                    continuation.resume(returning: "")
+                    let reason = "\(error)"
+                    Task { @MainActor [weak self] in
+                        self?.liveConsoleLines.append(L(
+                            "【调试】bridge \(args.first ?? "") 启动失败: \(reason)",
+                            "[Debug] bridge \(args.first ?? "") failed to launch: \(reason)"
+                        ))
+                        continuation.resume(returning: "")
+                    }
                 }
             }
         }
@@ -214,8 +249,8 @@ extension StudioViewModel {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let authURLStr = json["auth_url"] as? String,
               let url = URL(string: authURLStr) else {
-            if !statusMessage.contains("初始化") && !statusMessage.contains("Initializ") && !statusMessage.contains("Python") {
-                statusMessage = L("获取 Google 授权链接失败", "Failed to obtain Google OAuth authorization URL")
+            if !statusMessage.contains("初始化") && !statusMessage.contains("Initializ") && !statusMessage.contains("Python") && !statusMessage.contains("安装") && !statusMessage.contains("install") {
+                statusMessage = L("获取 Google 授权链接失败，请查看控制台【调试】日志", "Failed to obtain Google OAuth authorization URL — see the [Debug] line in the console")
             }
             return
         }

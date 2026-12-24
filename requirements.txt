@@ -2,7 +2,8 @@
 # Note: EasyColab.app automatically bootstraps these in ~/Library/Application Support/EasyColab/venv on first login.
 # Cloud GPU inference dependencies (PyTorch, DiffSynth-Studio, llama.cpp, ComfyUI) are installed automatically on Colab.
 
-google-colab-cli>=0.7.5
+# colab-cli 0.7.6+ stores OAuth tokens in the OS keyring and deletes token.json after migration; colab_bridge.py reads/writes token.json directly, so pin to the last file-based version (0.7.5). The import fallback in colab_bridge.py only prevents a crash on newer versions.
+google-colab-cli>=0.7.5,<0.7.6
 google-auth>=2.28.0
 google-auth-oauthlib>=1.2.0
 requests>=2.31.0
