@@ -1174,7 +1174,8 @@ enum LocalRuntimePaths {
         for py in candidates where fm.isExecutableFile(atPath: py) {
             let check = Process()
             check.executableURL = URL(fileURLWithPath: py)
-            check.arguments = ["-c", "import colab_cli, google.auth, websocket"]
+            // 探针同时校验 colab_cli.auth.TOKEN_CONFIG_PATH 是否存在：google-colab-cli >= 0.7.6 改用 keyring 存储令牌，与 colab_bridge.py 不兼容，需落到下方按 requirements.txt 固定版本重装
+            check.arguments = ["-c", "import colab_cli, google.auth, websocket, colab_cli.auth as _a, sys; sys.exit(0 if hasattr(_a, 'TOKEN_CONFIG_PATH') else 3)"]
             check.standardOutput = Pipe()
             check.standardError = Pipe()
             if (try? check.run()) != nil {
