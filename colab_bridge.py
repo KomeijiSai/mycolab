@@ -979,7 +979,7 @@ def cmd_wake(gpu_type: str, app_py_path: str):
 
         print("WAKE_LOG: 正在云端配置 Google Drive 持久化、多模型引擎并启动隧道 (约需 40~90 秒)...", flush=True)
         boot_code = r"""
-import os, sys, time, re, shutil, subprocess
+import os, sys, time, re, shutil, subprocess, threading
 
 with open(ADMIN_STAGE, encoding="ascii") as stream:
     admin_password = stream.read()
@@ -1012,40 +1012,73 @@ _native_drive_ok = (
     and os.path.exists("/content")
     and os.stat("/content/drive/MyDrive").st_dev != os.stat("/content").st_dev
 )
-if not _native_drive_ok and os.path.exists(rc_existing):
-    if not shutil.which("rclone"):
-        subprocess.run(
-            ["bash", "-lc", "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
-            check=False,
-        )
-    if shutil.which("rclone") and not os.path.ismount("/content/drive/MyDrive"):
-        mk_res = subprocess.run(["rclone", "mkdir", "easycolab_gdrive:EasyColab_Drive"], check=False)
-        if mk_res.returncode == 0 and os.path.exists("/dev/fuse") and (shutil.which("fusermount3") or shutil.which("fusermount")):
-            os.makedirs("/content/drive/MyDrive", exist_ok=True)
-            subprocess.Popen(
-                [
-                    "rclone", "mount", "easycolab_gdrive:EasyColab_Drive", "/content/drive/MyDrive",
-                    "--vfs-cache-mode", "writes",
-                    "--vfs-write-back", "3s",
-                    "--dir-cache-time", "15s",
-                    "--drive-chunk-size", "64M",
-                    "--buffer-size", "32M",
-                    "--allow-non-empty",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            for _ in range(10):
-                if os.path.ismount("/content/drive/MyDrive"):
-                    print("✅ 已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！", flush=True)
+def _mount_gdrive():
+    # 【调试】后台安装 fuse3 + rclone 并挂载自有 OAuth 云盘。放线程里跑：rclone 下载偶尔极慢（实测 5 分钟），
+    # 以前同步执行会撞上启动单元 300 秒超时，内核被掐断后挂载步骤永远跑不到。报错全部落日志，不再吞掉。
+    _drv_log = open("/content/.easycolab_drive_mount.log", "a", buffering=1)
+    def _dlog(msg):
+        _drv_log.write(time.strftime("[%H:%M:%S] ") + str(msg) + "\n")
+    try:
+        if _native_drive_ok or os.path.ismount("/content/drive/MyDrive"):
+            _dlog("云盘已挂载，跳过")
+            return
+        # 新版 rclone 硬性依赖 fuse3 的 fusermount3；Colab 镜像只有 fuse2，不装必失败
+        # （报错形如 fusermount: exec: "fusermount3": executable file not found in $PATH）
+        if not shutil.which("fusermount3"):
+            _dlog("安装 fuse3 ...")
+            subprocess.run(["apt-get", "update", "-qq"], check=False, stdout=_drv_log, stderr=_drv_log)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "fuse3"], check=False, stdout=_drv_log, stderr=_drv_log)
+            _dlog("fusermount3: " + str(shutil.which("fusermount3")))
+        if not shutil.which("rclone"):
+            for _attempt in range(2):
+                _dlog("安装 rclone（第 %d 次）..." % (_attempt + 1))
+                subprocess.run(
+                    ["bash", "-lc", "curl -fL --connect-timeout 20 --max-time 240 https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && chmod +x /usr/local/bin/rclone && rm -rf /tmp/rclone*"],
+                    check=False, stdout=_drv_log, stderr=_drv_log,
+                )
+                if shutil.which("rclone"):
                     break
-                time.sleep(0.5)
-            else:
-                try:
-                    if not os.listdir("/content/drive/MyDrive"):
-                        os.rmdir("/content/drive/MyDrive")
-                except Exception:
-                    pass
+            _dlog("rclone: " + str(shutil.which("rclone")))
+        if not shutil.which("rclone"):
+            _dlog("rclone 安装失败，放弃挂载")
+            return
+        mk_res = subprocess.run(["rclone", "mkdir", "easycolab_gdrive:EasyColab_Drive"], check=False, stdout=_drv_log, stderr=_drv_log)
+        if mk_res.returncode != 0:
+            _dlog("rclone mkdir 失败 rc=%s，放弃挂载" % mk_res.returncode)
+            return
+        if not os.path.exists("/dev/fuse") or not (shutil.which("fusermount3") or shutil.which("fusermount")):
+            _dlog("缺少 /dev/fuse 或 fusermount3，放弃挂载")
+            return
+        os.makedirs("/content/drive/MyDrive", exist_ok=True)
+        subprocess.Popen(
+            [
+                "rclone", "mount", "easycolab_gdrive:EasyColab_Drive", "/content/drive/MyDrive",
+                "--vfs-cache-mode", "writes",
+                "--vfs-write-back", "3s",
+                "--dir-cache-time", "15s",
+                "--drive-chunk-size", "64M",
+                "--buffer-size", "32M",
+                "--allow-non-empty",
+            ],
+            stdout=_drv_log, stderr=_drv_log,
+        )
+        for _ in range(60):
+            if os.path.ismount("/content/drive/MyDrive"):
+                print("✅ 已通过自定义 OAuth 自动挂载 Google Drive (/content/drive/MyDrive)！", flush=True)
+                _dlog("挂载成功")
+                return
+            time.sleep(0.5)
+        _dlog("挂载超时（30s），rclone 输出见上方日志")
+        try:
+            if not os.listdir("/content/drive/MyDrive"):
+                os.rmdir("/content/drive/MyDrive")
+        except Exception:
+            pass
+    except Exception as _e:
+        _dlog("挂载流程异常: %r" % (_e,))
+
+if not _native_drive_ok and os.path.exists(rc_existing):
+    threading.Thread(target=_mount_gdrive, daemon=True).start()
 
 # 1. 如果尚未安装 DiffSynth-Studio，自动快速安装 (含最新 transformers 以支持 Qwen3.8-27B)
 if not os.path.exists("/content/DiffSynth-Studio"):
@@ -1137,12 +1170,30 @@ else:
                 except Exception:
                     pass
 
-        try:
-            outputs = _run_boot_on_runtime(use_saved_kernel=True)
-        except Exception:
-            target_session.kernel_id = None
-            target_session.session_id = None
-            outputs = _run_boot_on_runtime(use_saved_kernel=False)
+        # 【调试】启动单元执行加入重试退避：内核代理链路 (*.prod.r.colab.dev) 经代理节点时偶发
+        # SSL EOF / 连接被掐；原来只连试两次（旧内核→新内核）且无间隔，抖动一下就整体失败、实例白开。
+        # 现在首次失败后切新内核，之后仅对连接类错误重试，最多 6 次，退避 8/16/24/32 秒。
+        outputs = None
+        for boot_attempt in range(6):
+            try:
+                outputs = _run_boot_on_runtime(use_saved_kernel=(boot_attempt == 0))
+                break
+            except Exception as boot_err:
+                target_session.kernel_id = None
+                target_session.session_id = None
+                err_name = type(boot_err).__name__
+                retryable = (
+                    isinstance(boot_err, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+                    or "SSL" in err_name or "WebSocket" in err_name or "Timeout" in err_name or "Closed" in err_name
+                )
+                if boot_attempt == 0:
+                    print(f"WAKE_LOG: ℹ️ 旧内核连接失败（{err_name}），改用新内核重试...", flush=True)
+                    continue
+                if not retryable or boot_attempt == 5:
+                    raise
+                wait_s = 8 * boot_attempt
+                print(f"WAKE_LOG: ⚠️ 启动单元连接内核失败（{err_name}），{wait_s} 秒后第 {boot_attempt + 1} 次重试...", flush=True)
+                time.sleep(wait_s)
 
         for out in outputs:
             if "text" in out:
