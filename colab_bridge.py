@@ -22,7 +22,11 @@ import signal
 import argparse
 import tempfile
 import threading
+import traceback
 import contextlib
+import html
+import shutil
+import subprocess
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -90,7 +94,12 @@ def _sync_macos_system_proxies_to_env():
 _sync_macos_system_proxies_to_env()
 os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "75")
 
-from colab_cli.auth import PUBLIC_SCOPES, TOKEN_CONFIG_PATH, REMOTE_REDIRECT_URI
+try:
+    from colab_cli.auth import PUBLIC_SCOPES, TOKEN_CONFIG_PATH, REMOTE_REDIRECT_URI
+except ImportError:
+    # google-colab-cli >= 0.7.6 将 TOKEN_CONFIG_PATH 改名为 LEGACY_TOKEN_PATH，且令牌改存 keyring（见下方警告）；此回退仅避免导入崩溃，不代表完整兼容
+    from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI, LEGACY_TOKEN_PATH as TOKEN_CONFIG_PATH
+    sys.stderr.write("[调试] colab_bridge: 警告 google-colab-cli >= 0.7.6 已改用系统 keyring 存储 OAuth 令牌并在迁移后删除 token.json，而本 bridge 仍直接读写 token.json，登录状态将无法持久化；请将 venv 内 google-colab-cli 固定为 <0.7.6\n")
 from colab_cli.common import state
 from colab_cli.client import (
     Accelerator,
@@ -579,6 +588,13 @@ def _single_shot_colab_assign():
             os.environ["COLAB_CLI_ASSIGN_RETRIES"] = prev_retries
 
 
+# 【调试】高配机型抢卡重试策略（模块级常量，便于测试引用与后续调整）：
+# 30 次，6s → 10s → 之后固定 20s（最后一个值复用），总计约 10 分钟；间隔别再压短，避免触发 Colab 429 限流。
+# 原值 3 次 / [6, 10] 对 G4 时段性缺货基本等于放弃。
+WAKE_ASSIGN_MAX_ATTEMPTS = 30
+WAKE_ASSIGN_RETRY_DELAYS = (6.0, 10.0, 20.0)
+
+
 def _allocate_fresh_session(session_name: str, gpu_type: str) -> SessionState:
     accel = _resolve_gpu_accel(gpu_type)
     gpu_desc = _gpu_display_label(accel)
@@ -588,8 +604,8 @@ def _allocate_fresh_session(session_name: str, gpu_type: str) -> SessionState:
 
     print(f"WAKE_LOG: 🚀 正在向 Google Colab 申请分配 {gpu_desc} 实例...", flush=True)
 
-    max_attempts = 3
-    retry_delays = [6.0, 10.0]
+    max_attempts = WAKE_ASSIGN_MAX_ATTEMPTS
+    retry_delays = list(WAKE_ASSIGN_RETRY_DELAYS)
     attempt = 0
     shape_idx = 0
     cleaned_412_orphans = False
@@ -1536,6 +1552,9 @@ def run_cli(argv=None):
     """供独立 CLI 或打包后的 Windows exe (--bridge-cli) 子进程模式统一调用"""
     try:
         main(argv)
+    except Exception:
+        # 【调试】main() 内部异常必须打到 stderr（下方 os._exit 会跳过默认的 traceback 打印），否则宿主只能看到 "exit 0" 与空输出
+        traceback.print_exc()
     finally:
         sys.stdout.flush()
         sys.stderr.flush()

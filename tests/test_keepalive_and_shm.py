@@ -253,7 +253,12 @@ class HighTierAllocationReconciliationTest(unittest.TestCase):
         err_503 = ColabRequestError("503 Service Unavailable", None, resp_503)
 
         fake_client = mock.MagicMock()
-        fake_client.assign.side_effect = [err_503, err_503, err_503]
+
+        def always_503(*_args, **_kwargs):
+            raise err_503
+
+        # 503 无限抛：申请次数由模块常量 WAKE_ASSIGN_MAX_ATTEMPTS 决定，测试不写死
+        fake_client.assign.side_effect = always_503
         fake_client.list_assignments.return_value = []
 
         with mock.patch.object(colab_bridge.state, "_client", fake_client), \
@@ -263,8 +268,12 @@ class HighTierAllocationReconciliationTest(unittest.TestCase):
 
         self.assertIn("算力池库存不足", str(ctx.exception))
         self.assertIn("HTTP 503", str(ctx.exception))
+        self.assertIn(f"连续 {colab_bridge.WAKE_ASSIGN_MAX_ATTEMPTS} 次", str(ctx.exception))
+        self.assertEqual(fake_client.assign.call_count, colab_bridge.WAKE_ASSIGN_MAX_ATTEMPTS)
         shapes_tried = [call.kwargs.get("shape") for call in fake_client.assign.call_args_list]
-        self.assertEqual(shapes_tried, [None, Shape.HIGH_RAM, None])
+        # 形状在候选列表间循环：前三次为 None → HIGH_RAM → None，且只会出现候选形状
+        self.assertEqual(shapes_tried[:3], [None, Shape.HIGH_RAM, None])
+        self.assertTrue(set(shapes_tried) <= {None, Shape.HIGH_RAM})
 
     def test_cmd_wake_adopts_untracked_g4_and_unassigns_old_a100(self):
         from colab_cli.client import Accelerator, Shape
